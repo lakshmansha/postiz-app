@@ -1,3 +1,7 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 This project is Postiz, a tool to schedule social media and chat posts to 28+ channels.
 You can add posts to the calendar, they will be added into a workflow and posted at the right time.
 You can find things like:
@@ -13,8 +17,28 @@ We have 3 important folders
 
 - apps/backend - this is where the API code is (NESTJS)
 - apps/orchestrator - this is temporal, it's for background jobs (NESTJS) it contains all the workflows and activities
-- apps/frontend - this is the code of the frontend (Vite ReactJS)
+- apps/frontend - this is the code of the frontend (Next.js, React). `apps/frontend/AGENTS.md` warns that this Next.js version has breaking changes: read `node_modules/next/dist/docs/` before writing Next-specific code.
 - /libraries contains a lot of services shared between backend and orchestrator and frontend components.
+- Smaller apps: apps/commands (NestJS CLI commands), apps/extension (Vite Chrome extension), apps/sdk (published `@postiz/node` SDK).
+
+## Commands (run from repo root)
+
+- `pnpm install` (postinstall runs `prisma-generate`)
+- `pnpm run dev` - extension + orchestrator + backend + frontend in parallel; `pnpm run dev-backend` - backend + frontend only; single app: `pnpm run dev:backend|dev:frontend|dev:orchestrator`
+- `pnpm run dev:docker` - starts the local infra from `docker-compose.dev.yaml`
+- `pnpm run build` (frontend, backend, orchestrator, sequentially); single app: `pnpm run build:backend|build:frontend|build:orchestrator|build:extension`
+- `pnpm test` - Jest via NX (`getJestProjects()`), with coverage. Single test: `pnpm exec jest path/to/file.spec.ts` or `-t "name"`
+- Prisma (pinned to 6.5.0, schema at `libraries/nestjs-libraries/src/database/prisma/schema.prisma`): `pnpm run prisma-generate`, `prisma-db-push`, `prisma-db-pull`, `prisma-reset`. There is no migrations folder, schema changes are applied with `db push`, which is why schema changes need extra care in production.
+- Config comes from a root `.env` (see `.env.example`; keep it updated when adding variables). Dev scripts load it via `dotenv -e ../../.env`.
+- Conventional commits (`feat:`, `fix:`, `chore:`).
+
+## Architecture
+
+- **Request path**: `apps/backend/src/api/routes` (internal API used by the frontend) and `apps/backend/src/public-api/routes` (public API/SDK) are thin controllers. The logic lives in `libraries/nestjs-libraries/src` (e.g. `database/prisma/<domain>` holds repository + service + module per domain, `dtos`, `services`).
+- **Background work**: posting is not done in the backend. Scheduling a post starts a Temporal workflow in `apps/orchestrator/src/workflows` (post workflows in `post-workflows/`, plus refresh-token, autopost, digest email, media processing, etc.), which calls activities in `apps/orchestrator/src/activities`. Temporal client wiring is in `libraries/nestjs-libraries/src/temporal`. Redis is used for caching and queues.
+- **Social providers**: each channel is a class in `libraries/nestjs-libraries/src/integrations/social/*.provider.ts` implementing `social.integrations.interface.ts`, registered through `integrations/integration.manager.ts`. Token refresh and missing-scope handling live in `refresh.integration.service.ts` and `integration.missing.scopes.ts`. Provider-specific behaviour goes in the provider, never in generic code (see the rules below).
+- **AI/agent/MCP**: `libraries/nestjs-libraries/src/chat` (Mastra-based agent, MCP server, tools in `chat/tools`) and `agent/` expose Postiz functionality to AI agents. New tools must follow the data-exposure rules below.
+- **Frontend**: routing in `apps/frontend/src/app`, components in `apps/frontend/src/components`, shared UI in `components/ui`; shared React code in `libraries/react-shared-libraries`, fetch helpers in `libraries/helpers`.
 
 We are using only pnpm, don't use any other dependency manager.
 Never install frontend components from npmjs, focus on writing native components.
