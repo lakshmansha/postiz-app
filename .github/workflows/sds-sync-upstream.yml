@@ -1,0 +1,109 @@
+---
+# SDS: weekly check for new upstream Postiz commits.
+# - Mirrors gitroomhq/postiz-app main into the upstream-main branch.
+# - Merges it into a sync/upstream-<date> branch based on sds-main and opens a PR to sds-main.
+#   Merging that PR triggers "SDS - Build image".
+# - If the merge conflicts with SDS changes, opens an issue listing the conflicting files instead.
+# Needs: repo secret SYNC_TOKEN, a fine-grained token for this repo with Contents, Workflows,
+# Pull requests and Issues set to Read and write (GITHUB_TOKEN can't push upstream workflow-file changes).
+name: "SDS - Sync upstream Postiz"
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: sds-sync-upstream
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.repository != 'gitroomhq/postiz-app'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+    steps:
+      - name: Checkout sds-main
+        uses: actions/checkout@v4
+        with:
+          ref: sds-main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Fetch upstream and mirror it to upstream-main
+        run: |
+          git config user.name "sds-sync"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/gitroomhq/postiz-app.git
+          git fetch upstream main --tags
+          git push --force origin upstream/main:refs/heads/upstream-main
+
+      - name: Merge upstream into a sync branch
+        id: merge
+        run: |
+          behind=$(git rev-list --count HEAD..upstream/main)
+          echo "behind=${behind}" >> "$GITHUB_OUTPUT"
+          if [ "$behind" = "0" ]; then
+            echo "sds-main already includes upstream/main" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          version=$(git describe --tags --abbrev=0 upstream/main 2>/dev/null || echo unknown)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          branch="sync/upstream-$(git rev-parse --short upstream/main)"
+          echo "branch=${branch}" >> "$GITHUB_OUTPUT"
+          git switch -c "$branch"
+          if git merge --no-edit -m "chore: merge upstream Postiz ${version}" upstream/main; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            git push --force origin "$branch"
+          else
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U > /tmp/conflicts.txt
+            git merge --abort
+          fi
+
+      - name: Open pull request
+        if: steps.merge.outputs.conflict == 'false'
+        env:
+          BRANCH: ${{ steps.merge.outputs.branch }}
+          BEHIND: ${{ steps.merge.outputs.behind }}
+          VERSION: ${{ steps.merge.outputs.version }}
+        run: |
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')" ]; then
+            echo "PR for $BRANCH already open" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "Merges ${BEHIND} new upstream Postiz commits (latest tag: ${VERSION}) into \`sds-main\`. The merge was clean."
+            echo
+            echo "Upstream changes: https://github.com/gitroomhq/postiz-app/compare/$(git merge-base sds-main upstream/main)...$(git rev-parse upstream/main)"
+            echo
+            echo "# QA"
+            echo "1. [ ] Read the upstream changes above, especially anything touching LinkedIn, Instagram or the Prisma schema."
+            echo "2. [ ] Merge this PR and wait for \"SDS - Build image\" to push the new image to Docker Hub."
+            echo "3. [ ] On the VM, pull the new image, restart Postiz and check login, the calendar and posting to one channel."
+          } > /tmp/body.md
+          gh pr create --base sds-main --head "$BRANCH" \
+            --title "chore: merge upstream Postiz ${VERSION} (${BEHIND} commits)" \
+            --body-file /tmp/body.md
+
+      - name: Open issue on conflict
+        if: steps.merge.outputs.conflict == 'true'
+        env:
+          BEHIND: ${{ steps.merge.outputs.behind }}
+          VERSION: ${{ steps.merge.outputs.version }}
+        run: |
+          title="Upstream Postiz ${VERSION} conflicts with sds-main"
+          if [ -n "$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq '.[0].number')" ]; then
+            exit 0
+          fi
+          {
+            echo "Merging ${BEHIND} new upstream commits into \`sds-main\` conflicts in:"
+            echo
+            sed 's/^/- `/; s/$/`/' /tmp/conflicts.txt
+            echo
+            echo "Resolve locally: \`git fetch origin && git switch sds-main && git merge origin/upstream-main\`, fix the files, push."
+          } > /tmp/issue.md
+          gh issue create --title "$title" --body-file /tmp/issue.md
